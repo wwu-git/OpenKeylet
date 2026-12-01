@@ -295,11 +295,83 @@ async fn authenticate(session: &mut SshSession, connection: &DecryptedConnection
     Ok(())
 }
 
+fn ssh_stage_error(
+    stage: crate::mcp_error::McpErrorStage,
+    code: &'static str,
+    message: String,
+    next_action: &'static str,
+) -> anyhow::Error {
+    anyhow::Error::new(crate::mcp_error::McpToolError::new(
+        stage,
+        crate::mcp_error::DispatchState::No,
+        code,
+        message,
+        next_action,
+    ))
+}
+
+fn classify_ssh_connect_error(
+    error: &anyhow::Error,
+    redacted_message: String,
+    has_jump: bool,
+) -> anyhow::Error {
+    if let Some(mut existing) = crate::mcp_error::downcast_mcp_error(error) {
+        existing.message = redacted_message;
+        return anyhow::Error::new(existing);
+    }
+    let lower = redacted_message.to_ascii_lowercase();
+    let is_jump = has_jump && lower.contains("jump host a");
+    let (stage, code, next_action) = if lower.contains("not trusted")
+        || lower.contains("host key mismatch")
+        || lower.contains("host verification failed")
+        || lower.contains("host certificate")
+        || lower.contains("pinned ssh host key")
+    {
+        (
+            if is_jump {
+                crate::mcp_error::McpErrorStage::SshJumpTrust
+            } else {
+                crate::mcp_error::McpErrorStage::SshHostTrust
+            },
+            "sshHostTrustFailed",
+            "Verify the host fingerprint or CA against a trusted source and confirm it via OpenKeylet or ssh-trust CLI before retrying.",
+        )
+    } else if lower.contains("authentication failed")
+        || lower.contains("no ssh password")
+        || lower.contains("no ssh private key")
+        || lower.contains("no ssh username")
+        || lower.contains("passphrase")
+        || lower.contains("user certificate")
+    {
+        (
+            if is_jump {
+                crate::mcp_error::McpErrorStage::SshJumpAuth
+            } else {
+                crate::mcp_error::McpErrorStage::SshAuth
+            },
+            "sshAuthFailed",
+            "Verify the saved SSH credentials, key/passphrase, or user certificate validity before retrying.",
+        )
+    } else {
+        (
+            if is_jump {
+                crate::mcp_error::McpErrorStage::SshJumpConnect
+            } else {
+                crate::mcp_error::McpErrorStage::SshConnect
+            },
+            "sshConnectFailed",
+            "Check SSH host, port, jump host reachability, and network/VPN before retrying.",
+        )
+    };
+    ssh_stage_error(stage, code, redacted_message, next_action)
+}
+
 pub(crate) async fn connect(
     vault: &Vault,
     connection: &DecryptedConnection,
 ) -> Result<SshConnection> {
     let jump = vault.ssh_jump_connection(connection)?;
+    let has_jump = jump.is_some();
     let operation = async {
         if let Some(jump) = &jump {
             let trust = vault.ssh_host_trust()?;
@@ -342,12 +414,24 @@ pub(crate) async fn connect(
     };
     let result = tokio::time::timeout(CONNECT_TIMEOUT, operation)
         .await
-        .context("SSH connection timed out")?;
+        .map_err(|_| {
+            ssh_stage_error(
+                if has_jump {
+                    crate::mcp_error::McpErrorStage::SshJumpConnect
+                } else {
+                    crate::mcp_error::McpErrorStage::SshConnect
+                },
+                "sshConnectTimeout",
+                "SSH connection timed out".to_owned(),
+                "Check SSH host, port, jump host, and network reachability before retrying.",
+            )
+        })?;
     result.map_err(|error: anyhow::Error| {
-        anyhow::anyhow!(crate::policy::redact_values(
+        let redacted = crate::policy::redact_values(
             format!("{error:#}"),
-            &route_secrets(connection, jump.as_ref())
-        ))
+            &route_secrets(connection, jump.as_ref()),
+        );
+        classify_ssh_connect_error(&error, redacted, has_jump)
     })
 }
 

@@ -275,6 +275,11 @@ fn reject_vault_internal_export_path(vault: &Vault, path: &Path) -> Result<()> {
             "Backup files cannot be saved inside the OpenKeylet data directory. Choose another location"
         );
     }
+    if let Some(key_file) = vault.key_file()
+        && fs::canonicalize(key_file).is_ok_and(|key_file| key_file == target)
+    {
+        bail!("Backup files cannot replace the OpenKeylet master key file. Choose another location");
+    }
     Ok(())
 }
 
@@ -1038,6 +1043,22 @@ mod tests {
             let error = export_to_file(&vault, vault.data_dir().join(name)).unwrap_err();
             assert!(error.to_string().contains("data directory"));
         }
+    }
+
+    #[test]
+    fn export_refuses_to_overwrite_a_master_key_file_outside_the_vault_directory() {
+        use crate::crypto::key_location::{KeyLocations, KeyPlace};
+        let directory = tempdir().unwrap();
+        let data_dir = directory.path().join("vault");
+        let key_file = directory.path().join("keys").join("master.key");
+        let locations =
+            KeyLocations::new(&data_dir, key_file.clone(), KeyPlace::FileOutsideDataDir);
+        let vault = Vault::open_with_key_locations(data_dir, locations).unwrap();
+        let before = fs::read(&key_file).unwrap();
+
+        let error = export_to_file(&vault, &key_file).unwrap_err();
+        assert!(error.to_string().contains("master key file"), "{error}");
+        assert_eq!(fs::read(&key_file).unwrap(), before);
     }
 
     #[test]

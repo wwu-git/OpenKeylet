@@ -265,6 +265,41 @@ fn migration_backup_failure_leaves_original_vault_untouched() {
 }
 
 #[test]
+fn migration_backup_never_copies_a_key_from_outside_the_data_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("vault");
+    let key_file = directory.path().join("keys").join("master.key");
+    let locations = || {
+        crate::crypto::key_location::KeyLocations::new(
+            &data_dir,
+            key_file.clone(),
+            KeyPlace::FileOutsideDataDir,
+        )
+    };
+    let vault = Vault::open_with_key_locations(data_dir.clone(), locations()).unwrap();
+    let mut document = vault.read_document().unwrap();
+    document.version = 15;
+    vault.write_document_unlocked(&document).unwrap();
+    vault.migrate_oci_modules().unwrap();
+
+    let backup = fs::read_dir(&data_dir)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("before-oci-modules-")
+        })
+        .unwrap()
+        .path();
+    assert!(backup.join("vault.json").is_file());
+    assert!(!backup.join("master.key").exists());
+    assert!(!data_dir.join("master.key").exists());
+    assert!(key_file.is_file());
+}
+
+#[test]
 fn agent_can_create_bind_and_edit_oci_modules_without_changing_visibility() {
     let directory = tempfile::tempdir().unwrap();
     let vault = Vault::open(directory.path().into()).unwrap();

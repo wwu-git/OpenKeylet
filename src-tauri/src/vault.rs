@@ -1,6 +1,10 @@
 use crate::{
     api_catalog,
-    crypto::{MasterKey, create_owner_pin_verifier, verify_owner_pin},
+    crypto::{
+        MasterKey, create_owner_pin_verifier,
+        key_location::{KeyLocations, KeyPlace},
+        verify_owner_pin,
+    },
     model::{
         Activity, AppState, ConnectionInput, ImportSummary, ItemModule, McpState, NewActivity,
         OwnerEditorDraft, OwnerSecretField, OwnerSecretView, PortableConnection, PublicConnection,
@@ -97,6 +101,15 @@ pub struct DecryptedConnection {
 
 impl Vault {
     pub fn open(data_dir: PathBuf) -> Result<Self> {
+        let explicit = crate::storage::uses_explicit_data_dir(&data_dir);
+        let locations = KeyLocations::for_data_dir(&data_dir, explicit)?;
+        Self::open_with_key_locations(data_dir, locations)
+    }
+
+    pub(crate) fn open_with_key_locations(
+        data_dir: PathBuf,
+        locations: KeyLocations,
+    ) -> Result<Self> {
         fs::create_dir_all(&data_dir).context("Unable to create vault directory")?;
         let bootstrap = OpenOptions::new()
             .create(true)
@@ -109,7 +122,22 @@ impl Vault {
 
         let result = (|| {
             let vault_path = data_dir.join("vault.json");
-            let key = MasterKey::load_or_create(&data_dir, vault_path.exists())?;
+            // A document that does not parse yields no probes; the version
+            // check below reports it.
+            let existing = fs::read(&vault_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<VaultDocument>(&bytes).ok());
+            let probes: Vec<_> = existing
+                .iter()
+                .flat_map(|document| {
+                    document
+                        .connections
+                        .iter()
+                        .chain(document.trash.iter().map(|entry| &entry.connection))
+                })
+                .map(|connection| &connection.encrypted_secrets)
+                .collect();
+            let key = MasterKey::load_or_create(&locations, vault_path.exists(), &probes)?;
             let vault = Self {
                 inner: Arc::new(VaultInner {
                     lock_path: data_dir.join("vault.lock"),
@@ -142,6 +170,20 @@ impl Vault {
         })();
         let _ = FileExt::unlock(&bootstrap);
         result
+    }
+
+    pub(crate) fn encrypt_sidecar<T: serde::Serialize>(
+        &self,
+        value: &T,
+    ) -> Result<crate::model::SecretEnvelope> {
+        self.inner.key.encrypt(value)
+    }
+
+    pub(crate) fn decrypt_sidecar<T: serde::de::DeserializeOwned>(
+        &self,
+        envelope: &crate::model::SecretEnvelope,
+    ) -> Result<T> {
+        self.inner.key.decrypt(envelope)
     }
 
     pub fn ssh_host_trust(&self) -> Result<Vec<crate::model::SshHostTrust>> {
@@ -227,8 +269,17 @@ impl Vault {
         &self.inner.data_dir
     }
 
-    pub fn storage_label(&self) -> &str {
-        self.inner.key.source()
+    pub fn storage_label(&self) -> String {
+        self.inner.key.place().label()
+    }
+
+    pub fn key_place(&self) -> KeyPlace {
+        self.inner.key.place()
+    }
+
+    /// The master key file in use, or `None` when the key is in an OS key store.
+    pub fn key_file(&self) -> Option<&Path> {
+        self.inner.key.key_file()
     }
 
     // Device-local integration credentials never enter portable/cloud exports.
@@ -302,13 +353,17 @@ impl Vault {
             }
             fs::copy(&self.inner.vault_path, backup.join("vault.json"))
                 .context("Could not back up vault before OCI migration")?;
-            fs::copy(
-                self.inner.data_dir.join("master.key"),
-                backup.join("master.key"),
-            )
-            .context("Could not back up master key before OCI migration")?;
             File::open(backup.join("vault.json"))?.sync_all()?;
-            File::open(backup.join("master.key"))?.sync_all()?;
+            // The migration keeps the same key where it is. Copying a key kept
+            // outside the data directory into this backup would bring it back
+            // inside, so only a key already inside is copied.
+            if self.key_place() == KeyPlace::FileInsideDataDir
+                && let Some(key_file) = self.key_file()
+            {
+                fs::copy(key_file, backup.join("master.key"))
+                    .context("Could not back up master key before OCI migration")?;
+                File::open(backup.join("master.key"))?.sync_all()?;
+            }
             document.version = VAULT_VERSION;
             self.write_document_unlocked(&document)
         })
@@ -1160,7 +1215,7 @@ impl Vault {
             browser_bridge,
             security: SecurityState {
                 encrypted: true,
-                storage: self.storage_label().to_owned(),
+                storage: self.storage_label(),
             },
             settings: document.settings.clone(),
         })

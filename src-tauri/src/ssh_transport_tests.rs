@@ -1049,7 +1049,9 @@ async fn mcp_reports_unknown_ssh_outcome_and_preserves_partial_output() {
     tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     fixture.closed().await;
     assert!(fixture.vault.activities().unwrap().iter().any(|activity| {
-        activity.status == "error" && activity.error.starts_with("SSH remote outcome unknown")
+        activity.status == "error"
+            && activity.action == "SSH cut-before-exit"
+            && activity.error.starts_with("SSH remote outcome unknown")
     }));
 }
 

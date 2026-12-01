@@ -290,7 +290,7 @@ pub async fn execute_api(
     let mut response = request
         .send()
         .await
-        .map_err(|error| anyhow::anyhow!(api_request_error_message(&error)))?;
+        .map_err(|error| anyhow::Error::new(crate::mcp_error::classify_reqwest_error(&error)))?;
     let status = response.status();
     let response_url = response.url().clone();
     let response_headers = visible_response_headers(response.headers())
@@ -560,7 +560,7 @@ async fn execute_native_request_with(
     let response = client
         .execute(request)
         .await
-        .map_err(|error| anyhow::anyhow!(api_request_error_message(&error)))?;
+        .map_err(|error| anyhow::Error::new(crate::mcp_error::classify_reqwest_error(&error)))?;
     if response.status().is_redirection() {
         bail!("Native API redirect blocked");
     }
@@ -630,7 +630,7 @@ async fn execute_oci_request_with(
     let response = client
         .execute(request)
         .await
-        .map_err(|error| anyhow::anyhow!(api_request_error_message(&error)))?;
+        .map_err(|error| anyhow::Error::new(crate::mcp_error::classify_reqwest_error(&error)))?;
     let status = response.status();
     if status.is_redirection() {
         bail!("OCI redirect blocked");
@@ -2168,20 +2168,6 @@ fn form_values(value: Value) -> Vec<String> {
             .collect(),
         Value::Null => Vec::new(),
         value => vec![query_value(&value)],
-    }
-}
-
-fn api_request_error_message(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() {
-        "API request timed out"
-    } else if error.is_connect() {
-        "Unable to connect to API service; check the address, network, VPN/proxy, and port"
-    } else if error.is_body() {
-        "API request or response body transfer failed"
-    } else if error.is_request() {
-        "Unable to send API request"
-    } else {
-        "API request failed"
     }
 }
 

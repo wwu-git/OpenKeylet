@@ -1,3 +1,5 @@
+pub mod key_location;
+
 use crate::model::{OwnerPinVerifier, SecretEnvelope};
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -7,7 +9,11 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs, path::Path};
+use key_location::{KeyLocations, KeyPlace};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -63,7 +69,9 @@ fn derive_owner_pin_hash(pin: &str, salt: &[u8]) -> Result<[u8; 32]> {
 pub struct MasterKey {
     bytes: [u8; 32],
     #[zeroize(skip)]
-    source: String,
+    place: KeyPlace,
+    #[zeroize(skip)]
+    key_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for MasterKey {
@@ -71,154 +79,47 @@ impl std::fmt::Debug for MasterKey {
         formatter
             .debug_struct("MasterKey")
             .field("bytes", &"[REDACTED]")
-            .field("source", &self.source)
+            .field("place", &self.place)
+            .field("key_file", &self.key_file)
             .finish()
     }
 }
 
 impl MasterKey {
-    pub fn load_or_create(data_dir: &Path, vault_exists: bool) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        {
-            let key_file = data_dir.join("master.key");
-            let legacy_key = if vault_exists && !key_file.exists() {
-                load_legacy_macos_key_without_ui()
-            } else {
-                None
-            };
-            Self::load_or_create_file_key(data_dir, vault_exists, legacy_key)
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        Self::load_or_create_inner(data_dir, vault_exists, true)
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn load_or_create_file_key(
-        data_dir: &Path,
+    /// Loads the vault key; `key_location` documents where it is looked for,
+    /// how `probes` (envelopes from the existing `vault.json`) decide between
+    /// candidates, and when a key is created or moved.
+    pub fn load_or_create(
+        locations: &KeyLocations,
         vault_exists: bool,
-        legacy_key: Option<[u8; 32]>,
+        probes: &[&SecretEnvelope],
     ) -> Result<Self> {
-        prepare_private_directory(data_dir)?;
-        let key_file = data_dir.join("master.key");
-
-        if key_file.exists() {
-            harden_private_file(&key_file)?;
-            let encoded = fs::read_to_string(&key_file)
-                .context("Unable to read the local permissions key file")?;
-            return Ok(Self {
-                bytes: decode_key(encoded.trim())?,
-                source: "Application-private master key file".to_owned(),
-            });
-        }
-
-        if let Some(bytes) = legacy_key {
-            write_private_file(&key_file, STANDARD_NO_PAD.encode(bytes).as_bytes())?;
-            return Ok(Self {
-                bytes,
-                source: "Application-private master key file".to_owned(),
-            });
-        }
-
-        if vault_exists {
-            bail!(
-                "Vault master key is missing; OpenKeylet will not show a macOS Keychain authorization prompt or generate a new key that overwrites existing data"
-            );
-        }
-
-        let mut bytes = [0_u8; 32];
-        getrandom::fill(&mut bytes)
-            .map_err(|error| anyhow::anyhow!("Unable to generate vault master key:{error}"))?;
-        write_private_file(&key_file, STANDARD_NO_PAD.encode(bytes).as_bytes())?;
-        Ok(Self {
-            bytes,
-            source: "Application-private master key file".to_owned(),
-        })
+        key_location::load_or_create(locations, vault_exists, probes)
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn load_or_create_inner(
-        data_dir: &Path,
-        vault_exists: bool,
-        use_keyring: bool,
-    ) -> Result<Self> {
-        prepare_private_directory(data_dir)?;
-        let key_file = data_dir.join("master.key");
-
-        if use_keyring && let Ok(entry) = keyring::Entry::new("mcp-vault", "master-key-v2") {
-            if let Ok(encoded) = entry.get_password() {
-                if let Ok(bytes) = decode_key(&encoded) {
-                    return Ok(Self {
-                        bytes,
-                        source: system_storage_label().to_owned(),
-                    });
-                }
-            }
-        }
-
-        if key_file.exists() {
-            harden_private_file(&key_file)?;
-            let encoded = fs::read_to_string(&key_file)
-                .context("Unable to read the local permissions key file")?;
-            return Ok(Self {
-                bytes: decode_key(encoded.trim())?,
-                source: "Local permissions key file".to_owned(),
-            });
-        }
-
-        if vault_exists {
-            bail!(
-                "Vault master key is missing; to avoid overwriting data, the program refused to generate a new key"
-            );
-        }
-
-        let mut bytes = [0_u8; 32];
-        getrandom::fill(&mut bytes)
-            .map_err(|error| anyhow::anyhow!("Unable to generate vault master key:{error}"))?;
-        let encoded = STANDARD_NO_PAD.encode(bytes);
-
-        if use_keyring && let Ok(entry) = keyring::Entry::new("mcp-vault", "master-key-v2") {
-            if entry.set_password(&encoded).is_ok() {
-                return Ok(Self {
-                    bytes,
-                    source: system_storage_label().to_owned(),
-                });
-            }
-        }
-
-        write_private_file(&key_file, encoded.as_bytes())?;
-        Ok(Self {
-            bytes,
-            source: "Local permissions key file".to_owned(),
-        })
+    pub fn place(&self) -> KeyPlace {
+        self.place
     }
 
-    pub fn source(&self) -> &str {
-        &self.source
+    /// The key file in use, or `None` when the key came from an OS key store.
+    pub fn key_file(&self) -> Option<&Path> {
+        self.key_file.as_deref()
     }
 
     #[cfg(target_os = "macos")]
     pub fn migrate_legacy_macos_key(data_dir: &Path) -> Result<bool> {
-        prepare_private_directory(data_dir)?;
-        let key_file = data_dir.join("master.key");
-        if key_file.exists() {
-            harden_private_file(&key_file)?;
-            return Ok(false);
-        }
-        if !data_dir.join("vault.json").exists() {
-            bail!("No legacy vault needs to be migrated");
-        }
-
-        let entry = keyring::Entry::new("mcp-vault", "master-key-v2")
-            .context("Unable to access the legacy macOS Keychain item")?;
-        let mut encoded = entry
-            .get_password()
-            .context("Not authorized to read the legacy macOS Keychain master key")?;
-        let decoded = decode_key(&encoded);
-        encoded.zeroize();
-        let bytes = decoded?;
-        write_private_file(&key_file, STANDARD_NO_PAD.encode(bytes).as_bytes())?;
-        Ok(true)
+        let explicit = crate::storage::uses_explicit_data_dir(data_dir);
+        let locations = KeyLocations::for_data_dir(data_dir, explicit)?;
+        key_location::import_legacy_key(&locations, || {
+            let entry = keyring::Entry::new("mcp-vault", "master-key-v2")
+                .context("Unable to access the legacy macOS Keychain item")?;
+            let encoded = Zeroizing::new(
+                entry
+                    .get_password()
+                    .context("Not authorized to read the legacy macOS Keychain master key")?,
+            );
+            decode_key(&encoded)
+        })
     }
 
     pub fn encrypt<T: Serialize>(&self, value: &T) -> Result<SecretEnvelope> {
@@ -240,16 +141,6 @@ fn decode_key(encoded: &str) -> Result<[u8; 32]> {
     decoded
         .try_into()
         .map_err(|_| anyhow::anyhow!("Invalid master key length"))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn system_storage_label() -> &'static str {
-    #[cfg(target_os = "windows")]
-    return "Windows Credential Manager";
-    #[cfg(all(unix, not(target_os = "macos")))]
-    return "Linux Secret Service";
-    #[allow(unreachable_code)]
-    "System secure storage"
 }
 
 #[cfg(target_os = "macos")]
@@ -317,8 +208,22 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()
             .context("Unable to sync local permissions key file")?;
     }
+    // A key file that already exists may be the only copy of a key, so it is
+    // never truncated or replaced.
     #[cfg(not(unix))]
-    fs::write(path, bytes).context("Unable to write local permissions key file")?;
+    {
+        use std::{fs::OpenOptions, io::Write};
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .context("Unable to create local permissions key file")?;
+        harden_private_file(path)?;
+        file.write_all(bytes)
+            .context("Unable to write local permissions key file")?;
+        file.sync_all()
+            .context("Unable to sync local permissions key file")?;
+    }
     Ok(())
 }
 
@@ -333,7 +238,7 @@ fn prepare_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn harden_private_file(path: &Path) -> Result<()> {
+pub(crate) fn harden_private_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -348,7 +253,35 @@ fn harden_private_file(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use key_location::SystemKeySlot;
     use tempfile::tempdir;
+
+    struct LegacyKeychain(Option<[u8; 32]>);
+
+    impl SystemKeySlot for LegacyKeychain {
+        fn read(&self) -> Option<[u8; 32]> {
+            self.0
+        }
+
+        fn store(&self, _key: &[u8; 32]) -> bool {
+            false
+        }
+    }
+
+    /// A self-contained data directory, with an optional legacy keychain key.
+    fn load_or_create_file_key(
+        data_dir: &Path,
+        vault_exists: bool,
+        legacy_key: Option<[u8; 32]>,
+    ) -> Result<MasterKey> {
+        let locations = KeyLocations::new(
+            data_dir,
+            data_dir.join("master.key"),
+            KeyPlace::FileInsideDataDir,
+        )
+        .with_legacy_keychain(LegacyKeychain(legacy_key));
+        MasterKey::load_or_create(&locations, vault_exists, &[])
+    }
 
     #[test]
     fn secret_roundtrip_and_tamper_detection() {
@@ -375,7 +308,7 @@ mod tests {
     #[test]
     fn existing_vault_without_master_key_is_rejected() {
         let directory = tempdir().unwrap();
-        let result = MasterKey::load_or_create_file_key(directory.path(), true, None);
+        let result = load_or_create_file_key(directory.path(), true, None);
         assert!(result.is_err());
         assert!(!directory.path().join("master.key").exists());
     }
@@ -383,12 +316,12 @@ mod tests {
     #[test]
     fn file_key_is_created_and_reused() {
         let directory = tempdir().unwrap();
-        let first = MasterKey::load_or_create_file_key(directory.path(), false, None).unwrap();
+        let first = load_or_create_file_key(directory.path(), false, None).unwrap();
         let envelope = first.encrypt(&"kept secret").unwrap();
         drop(first);
 
-        let second = MasterKey::load_or_create_file_key(directory.path(), true, None).unwrap();
-        assert_eq!(second.source(), "Application-private master key file");
+        let second = load_or_create_file_key(directory.path(), true, None).unwrap();
+        assert_eq!(second.place(), KeyPlace::FileInsideDataDir);
         assert_eq!(second.decrypt::<String>(&envelope).unwrap(), "kept secret");
     }
 
@@ -397,11 +330,11 @@ mod tests {
         let directory = tempdir().unwrap();
         let legacy_key = [42_u8; 32];
         let migrated =
-            MasterKey::load_or_create_file_key(directory.path(), true, Some(legacy_key)).unwrap();
+            load_or_create_file_key(directory.path(), true, Some(legacy_key)).unwrap();
         let envelope = migrated.encrypt(&"migrated secret").unwrap();
         drop(migrated);
 
-        let reopened = MasterKey::load_or_create_file_key(directory.path(), true, None).unwrap();
+        let reopened = load_or_create_file_key(directory.path(), true, None).unwrap();
         assert_eq!(
             reopened.decrypt::<String>(&envelope).unwrap(),
             "migrated secret"
@@ -414,7 +347,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempdir().unwrap();
-        MasterKey::load_or_create_file_key(directory.path(), false, None).unwrap();
+        load_or_create_file_key(directory.path(), false, None).unwrap();
         let directory_mode = fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777;
         let key_mode = fs::metadata(directory.path().join("master.key"))
             .unwrap()

@@ -38,6 +38,20 @@ pub(crate) enum ActionCapabilitiesInput {
         query: HashMap<String, Value>,
         body: Option<Value>,
     },
+    SshRun {
+        #[serde(default)]
+        item: String,
+        item_id: Option<Uuid>,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        username: Option<String>,
+        command: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     NativeApi {
         #[serde(default)]
         item: String,
@@ -80,6 +94,7 @@ pub(crate) enum ActionCapabilitiesInput {
 pub(crate) enum SelectableCapability {
     Http,
     Fill,
+    Ssh,
 }
 
 impl SelectableCapability {
@@ -87,6 +102,7 @@ impl SelectableCapability {
         match self {
             Self::Http => "http",
             Self::Fill => "fill",
+            Self::Ssh => "ssh",
         }
     }
 }
@@ -161,6 +177,8 @@ pub(crate) enum NeedInputCode {
     TerminalUnavailable,
     InvalidTemplate,
     UnsupportedTarget,
+    MissingHostTrust,
+    MissingJumpHost,
 }
 
 #[derive(Clone, Copy, Serialize, JsonSchema)]
@@ -172,10 +190,65 @@ pub(crate) enum TargetSource {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HttpTarget {
     pub(crate) source: TargetSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) initial_origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) follows_redirects: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) project_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target_digest: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SshFieldSource {
+    Explicit,
+    SavedVisible,
+    SavedHidden,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SshHostTrustStatus {
+    TrustedKey,
+    TrustedCa,
+    Untrusted,
+    AllowedUntrustedDirect,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshHopSummary {
+    pub(crate) project_id: Uuid,
+    pub(crate) project_name: String,
+    pub(crate) project_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host: Option<String>,
+    pub(crate) host_source: SshFieldSource,
+    pub(crate) port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) username: Option<String>,
+    pub(crate) username_source: SshFieldSource,
+    pub(crate) auth_mode: String,
+    pub(crate) host_trust_status: SshHostTrustStatus,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshTarget {
+    pub(crate) kind: &'static str,
+    pub(crate) endpoint: SshHopSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) jump_route: Option<SshHopSummary>,
+    pub(crate) target_digest: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -188,6 +261,7 @@ pub(crate) struct NextCall {
 #[serde(untagged)]
 pub(crate) enum ActionTarget {
     Http(HttpTarget),
+    Ssh(SshTarget),
     Local(LocalTarget),
 }
 

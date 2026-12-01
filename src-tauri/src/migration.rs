@@ -24,6 +24,7 @@ mod curl;
 mod keepass;
 mod onepassword;
 mod onepassword_csv;
+mod packages;
 #[cfg(feature = "gui")]
 pub(crate) use curl::parse_curl;
 
@@ -63,6 +64,10 @@ impl Preview {
 }
 
 pub fn read(path: &Path, format: &str) -> Result<Parsed> {
+    read_with_password(path, format, None)
+}
+
+pub fn read_with_password(path: &Path, format: &str, password: Option<&str>) -> Result<Parsed> {
     let file = std::fs::File::open(path).context("Could not open import file")?;
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX_BYTES + 1)
@@ -72,10 +77,14 @@ pub fn read(path: &Path, format: &str) -> Result<Parsed> {
         bytes.len() as u64 <= MAX_BYTES,
         "Import file exceeds 64 MiB"
     );
-    parse(&bytes, format)
+    parse_with_password(&bytes, format, password)
 }
 
 pub fn parse(bytes: &[u8], format: &str) -> Result<Parsed> {
+    parse_with_password(bytes, format, None)
+}
+
+pub fn parse_with_password(bytes: &[u8], format: &str, password: Option<&str>) -> Result<Parsed> {
     ensure!(
         bytes.len() as u64 <= MAX_BYTES,
         "Import file exceeds 64 MiB"
@@ -83,8 +92,9 @@ pub fn parse(bytes: &[u8], format: &str) -> Result<Parsed> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     let mut preview = Preview::default();
     let entries = match format {
-        "bitwarden" => bitwarden(bytes, &mut preview)?,
+        "bitwarden" => bitwarden(bytes, password, &mut preview)?,
         "chrome" => chrome_csv(bytes, &mut preview)?,
+        "keepass" if packages::is_kdbx(bytes) => packages::kdbx(bytes, password, &mut preview)?,
         "keepass" => keepass::parse(bytes, &mut preview)?,
         "1pux" => onepassword::parse(bytes, &mut preview)?,
         "1password-csv" => onepassword_csv::parse(bytes, &mut preview)?,
@@ -251,9 +261,15 @@ fn finish(entry: &mut Entry) -> Result<()> {
     Ok(())
 }
 
-fn bitwarden(bytes: &[u8], preview: &mut Preview) -> Result<Vec<Entry>> {
-    let root: Value = serde_json::from_slice(bytes)
-        .map_err(|e| anyhow::anyhow!("Invalid JSON at line {}, column {}", e.line(), e.column()))?;
+fn bitwarden(bytes: &[u8], password: Option<&str>, preview: &mut Preview) -> Result<Vec<Entry>> {
+    let json = |bytes: &[u8]| {
+        serde_json::from_slice::<Value>(bytes)
+            .map_err(|e| anyhow::anyhow!("Invalid JSON at line {}, column {}", e.line(), e.column()))
+    };
+    let mut root = json(bytes)?;
+    if root["encrypted"] == true {
+        root = json(&packages::bitwarden(&root, password)?)?;
+    }
     ensure!(
         root["encrypted"] == false,
         "Choose Bitwarden's unencrypted .json export; encrypted exports are not supported"

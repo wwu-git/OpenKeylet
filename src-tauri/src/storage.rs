@@ -1,14 +1,31 @@
 use anyhow::{Context, Result, bail};
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 pub const DATA_DIR_OVERRIDE_ENV: &str = "OPENKEYLET_DATA_DIR";
 const LEGACY_DATA_DIR_OVERRIDE_ENV: &str = "KRU_DATA_DIR";
 
 pub fn app_data_dir() -> Result<PathBuf> {
-    resolve_data_dir(
-        env::var_os(DATA_DIR_OVERRIDE_ENV).or_else(|| env::var_os(LEGACY_DATA_DIR_OVERRIDE_ENV)),
-        dirs::data_dir().map(|path| path.join("mcp-vault").join("v2")),
-    )
+    resolve_data_dir(data_dir_override(), default_data_dir())
+}
+
+/// Whether `data_dir` is anything other than the default data directory:
+/// chosen through `OPENKEYLET_DATA_DIR` / `KRU_DATA_DIR`, or passed in
+/// directly (tests, temporary vaults). Such a directory keeps its master key
+/// inside so that it stays self-contained.
+pub fn uses_explicit_data_dir(data_dir: &Path) -> bool {
+    data_dir_override().is_some() || default_data_dir().as_deref() != Some(data_dir)
+}
+
+fn data_dir_override() -> Option<OsString> {
+    env::var_os(DATA_DIR_OVERRIDE_ENV).or_else(|| env::var_os(LEGACY_DATA_DIR_OVERRIDE_ENV))
+}
+
+fn default_data_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|path| path.join("mcp-vault").join("v2"))
 }
 
 pub fn resolve_user_path(value: &str) -> Result<PathBuf> {
@@ -90,6 +107,17 @@ mod tests {
             resolve_data_dir(None, Some(PathBuf::from("/default"))).unwrap(),
             PathBuf::from("/default")
         );
+    }
+
+    #[test]
+    fn only_the_default_data_directory_is_not_explicit() {
+        let temporary = tempfile::tempdir().unwrap();
+        assert!(uses_explicit_data_dir(temporary.path()));
+        if data_dir_override().is_none()
+            && let Some(default) = default_data_dir()
+        {
+            assert!(!uses_explicit_data_dir(&default));
+        }
     }
 
     #[test]

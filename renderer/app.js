@@ -111,6 +111,7 @@ const staticCopy = [
   ['#migration-open', 'text', '迁入密码库', 'IMPORT VAULT'],
   ['#migration-format option[value="ssh"]', 'text', 'SSH 配置 · OpenSSH', 'SSH config · OpenSSH'],
   ['#migration-format option[value="env"]', 'text', '环境变量 · .env', 'Environment variables · .env'],
+  ['#migration-password', 'label', '文件密码（仅加密文件需要）', 'File password (encrypted files only)'],
   ['[data-module="SAFE / 05"] .settings-heading p', 'text', '用独立备份密码加密导出全部项目与 Passkey，也可恢复旧版备份。', 'Export all items and passkeys encrypted with a separate backup password, or restore an existing backup.'],
   ['#open-data-button', 'text', '打开数据目录', 'OPEN DATA FOLDER'],
   ['#owner-lock-description', 'text', 'PIN 保护明文查看、浏览器密码库访问和 Passkey 验证；模块值默认对 Agent 隐藏。', 'The PIN protects plaintext viewing, browser vault access and passkey verification. Module values are hidden from agents by default.'],
@@ -301,7 +302,7 @@ const api = {
   prepareBackupRestore: (id, password) => invoke('prepare_backup_restore', { id, password }),
   commitBackupRestore: (id, selection) => invoke('commit_backup_restore', { id, selection }),
   cancelBackupRestore: (id) => invoke('cancel_backup_restore', { id }),
-  prepareImport: (format) => invoke('prepare_import', { format }),
+  prepareImport: (format, password) => invoke('prepare_import', { format, password }),
   commitImport: (id) => invoke('commit_import', { id }),
   cancelImport: () => invoke('cancel_import'),
   dataFolder: () => invoke('open_data_folder'),
@@ -1488,7 +1489,8 @@ function renderActivity() {
   }
   container.innerHTML = activities.slice(0, activityVisibleCount).map(({ activity, sourceIndex }) => {
     const errorExpanded = expandedActivityErrors.has(activity.id);
-    return `<article class="activity-item"><div class="log-index">${String(state.activities.length - sourceIndex).padStart(4, '0')}</div><div class="activity-status ${activity.status === 'error' ? 'error' : ''}">${activity.status === 'error' ? '×' : '✓'}</div><div><div class="activity-title">${escapeHtml(activityAction(activity.action))} · ${escapeHtml(activity.connectionName)}</div><div class="activity-meta">${escapeHtml(activitySource(activity.source))} · ${activity.durationMs} ms</div>${activity.error ? `<button type="button" class="activity-error ${errorExpanded ? 'expanded' : ''}" data-expand-error="${activity.id}" aria-expanded="${errorExpanded}">${escapeHtml(publicMessage(activity.error, localized('操作失败', 'Operation failed. Details are available in the local log.')))}</button>` : ''}</div><time class="activity-time">${formatTime(activity.time)}</time></article>`;
+    const activityTitle = escapeHtml(`${activityAction(activity.action)} · ${activity.connectionName}`);
+    return `<article class="activity-item"><div class="log-index">${String(state.activities.length - sourceIndex).padStart(4, '0')}</div><div class="activity-status ${activity.status === 'error' ? 'error' : ''}">${activity.status === 'error' ? '×' : '✓'}</div><div><div class="activity-title" title="${activityTitle}">${activityTitle}</div><div class="activity-meta">${escapeHtml(activitySource(activity.source))} · ${activity.durationMs} ms</div>${activity.error ? `<button type="button" class="activity-error ${errorExpanded ? 'expanded' : ''}" data-expand-error="${activity.id}" aria-expanded="${errorExpanded}">${escapeHtml(publicMessage(activity.error, localized('操作失败', 'Operation failed. Details are available in the local log.')))}</button>` : ''}</div><time class="activity-time">${formatTime(activity.time)}</time></article>`;
   }).join('');
 }
 
@@ -3161,9 +3163,9 @@ const migrationWarnings = {
 function migrationHelp() {
   const format = $('#migration-format').value;
   const help = {
-    bitwarden: localized('在 Bitwarden 中导出未加密 JSON，然后选择文件预览。原文件不变；导入的秘密会加密存入本地库。', 'Export unencrypted JSON from Bitwarden, then choose the file to preview. Imported secrets are encrypted locally.'),
+    bitwarden: localized('在 Bitwarden 中导出未加密 JSON 或受密码保护的加密 JSON，然后选择文件预览。加密 JSON 需填写文件密码。原文件不变；导入的秘密会加密存入本地库。', 'Export unencrypted JSON or password-protected encrypted JSON from Bitwarden, then choose the file to preview. Enter the file password for encrypted JSON. Imported secrets are encrypted locally.'),
     chrome: localized('选择 Chrome 或 Edge 导出的密码 CSV。支持带引号、逗号和多行备注的文件。', 'Choose a password CSV exported by Chrome or Edge. Quoted fields, commas and multiline notes are supported.'),
-    keepass: localized('选择 KeePass 导出的 2.x XML 文件。本机预览，确认后加密保存。内容相同的项目会跳过，同名但内容不同的项目会另存。', 'Choose a KeePass 2.x XML export. Preview it locally and confirm to save it encrypted. Identical items are skipped. Different items with the same name are saved separately.'),
+    keepass: localized('选择 KeePass .kdbx 数据库或导出的 2.x XML 文件。.kdbx 需填写主密码，不支持密钥文件。本机预览，确认后加密保存。内容相同的项目会跳过，同名但内容不同的项目会另存。', 'Choose a KeePass .kdbx database or 2.x XML export. Enter the master password for .kdbx files; key files are not supported. Preview it locally and confirm to save it encrypted. Identical items are skipped. Different items with the same name are saved separately.'),
     '1pux': localized('选择 1Password 8 导出的 .1pux 文件。导出文件为明文。导入时在本机预览，确认后加密保存到保险库。', 'Choose a .1pux export from 1Password 8. The export contains plaintext. Review it locally and confirm to save it encrypted in your vault.'),
     '1password-csv': localized('选择 1Password 导出的 CSV 文件。本机预览登录和密码项目，确认后加密保存。归档项目会跳过。', 'Choose a CSV export from 1Password. Review login and password items locally and confirm to save them encrypted. Archived items are skipped.'),
     ssh: localized('选取一个 OpenSSH 配置文件。预览显式主机及路由。需同时选中可用的直连跳板，导入后再配置认证和主机指纹。', 'Choose one OpenSSH config file to preview explicit hosts and routes. Select the direct jump host as well, then configure credentials and host fingerprints after import.'),
@@ -3188,6 +3190,7 @@ function resetMigration() {
   envImportTemplate = '';
   $('#migration-copy-env-template').classList.add('hidden');
   $('#migration-curl').value = '';
+  $('#migration-password').value = '';
   if (batchImport) invoke(`cancel_${batchImport.format}_import`, { id: batchImport.id }).catch(() => {});
   batchImport = null;
   $('#migration-preview').replaceChildren(); $('#migration-preview').classList.add('hidden');
@@ -3198,7 +3201,7 @@ function resetMigration() {
 function setMigrationBusy(busy) {
   migrationBusy = busy;
   $('#migration-preview').inert = busy;
-  for (const key of ['curl', 'format', 'close', 'batch-undo', 'copy-env-template']) $(`#migration-${key}`).disabled = busy;
+  for (const key of ['curl', 'password', 'format', 'close', 'batch-undo', 'copy-env-template']) $(`#migration-${key}`).disabled = busy;
   updateImportSelection();
 }
 function updateImportSelection() {
@@ -3209,6 +3212,7 @@ function updateImportSelection() {
     ? localized('重新粘贴', 'PASTE AGAIN') : localized('预览命令', 'PREVIEW COMMAND');
   selectButton.disabled = migrationBusy || (format === 'curl' && !curlPreview && !$('#migration-curl').value.trim());
   $('#migration-curl-field').classList.toggle('hidden', format !== 'curl' || curlPreview);
+  $('#migration-password-field').classList.toggle('hidden', !['bitwarden', 'keepass'].includes(format));
   const selected = $$('#migration-preview input:checked');
   $('#migration-confirm').disabled = migrationBusy || (selectableImportFormats.has(format) && !selected.length);
   if (batchImport?.format !== 'ssh') return;
@@ -3304,6 +3308,7 @@ $('#migration-select').onclick = async () => {
     return;
   }
   let curlInput = $('#migration-curl').value;
+  let password = ['bitwarden', 'keepass'].includes(format) ? $('#migration-password').value : '';
   resetMigration(); const sequence = migrationSequence;
   setMigrationBusy(true);
   try {
@@ -3334,7 +3339,9 @@ $('#migration-select').onclick = async () => {
       renderBatchImport(result);
       return;
     }
-    const result = await api.prepareImport(format);
+    const response = api.prepareImport(format, password || null);
+    password = '';
+    const result = await response;
     if (!result || sequence !== migrationSequence) return;
     migrationId = result.id;
     const p = result.preview;
@@ -3359,6 +3366,7 @@ $('#migration-select').onclick = async () => {
     }
   } finally {
     curlInput = '';
+    password = '';
     setMigrationBusy(false);
     if (format === 'curl' && migrationId && sequence === migrationSequence) $('#migration-confirm').focus();
   }

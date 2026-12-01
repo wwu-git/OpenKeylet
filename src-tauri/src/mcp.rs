@@ -1,20 +1,24 @@
 use crate::{
     action_workflow::{
-        ActionCapabilitiesInput, ActionResponse, ActionTarget, HttpRemoteError, HttpResponseFormat,
-        HttpPagination, HttpTarget, HttpToolResponse, LocalTarget, MissingInput, NeedInputCode, NextCall, ProjectCandidate,
-        SelectedProject, SelectionReason, TargetSource, UnavailableCode,
+        ActionCapabilitiesInput, ActionResponse, ActionTarget, HttpPagination, HttpRemoteError,
+        HttpResponseFormat, HttpTarget, HttpToolResponse, LocalTarget, MissingInput, NeedInputCode,
+        NextCall, ProjectCandidate, SelectedProject, SelectionReason, SshFieldSource,
+        SshHopSummary, SshHostTrustStatus, SshTarget, TargetSource, UnavailableCode,
     },
     browser::{BrowserBridge, current_totp},
     desktop,
+    execution_ledger::{ExecutionLedger, ExecutionRecord},
     executor::{
-        ApiPreviewIssue, ApiRequestInput, ApiResponse, SshResponse, SshTransferResponse, describe_api_request,
-        execute_api, execute_local, execute_ssh, preview_api_request, ssh_download, ssh_upload,
+        ApiPreviewIssue, ApiRequestInput, ApiResponse, SshResponse, SshTransferResponse,
+        describe_api_request, execute_api, execute_local, execute_ssh, preview_api_request,
+        ssh_download, ssh_upload,
     },
+    mcp_error::{DispatchState, McpErrorStage, McpToolError, downcast_mcp_error, ssh_error_from_anyhow},
     model::NewActivity,
     native_workflow::NativeWorkflow,
     special_workflow::{FillTarget, TerminalSessionStep, VaultWriteOperation},
     terminal::{TerminalManager, TerminalOpenResult, TerminalReadResult},
-    vault::{DecryptedConnection, Vault},
+    vault::{DecryptedConnection, Vault, ssh_endpoint_host},
 };
 use anyhow::{Context, Result, bail};
 use rmcp::{
@@ -39,6 +43,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct VaultMcp {
     vault: Vault,
+    ledger: ExecutionLedger,
     browser: BrowserBridge,
     terminal: TerminalManager,
     active_item: Arc<RwLock<Option<Uuid>>>,
@@ -88,6 +93,7 @@ impl std::fmt::Debug for VaultMcp {
 impl VaultMcp {
     pub fn new(vault: Vault) -> Self {
         Self {
+            ledger: ExecutionLedger::new(vault.clone()),
             browser: BrowserBridge::new(vault.clone()),
             terminal: TerminalManager::new(),
             active_item: Arc::new(RwLock::new(None)),
@@ -97,6 +103,10 @@ impl VaultMcp {
             vault,
             tool_router: Self::tool_router(),
         }
+    }
+
+    pub fn list_tools(&self) -> Vec<rmcp::model::Tool> {
+        self.tool_router.list_all()
     }
 
     fn activity_source(&self) -> String {
@@ -686,7 +696,18 @@ impl VaultMcp {
         port: Option<u16>,
         username: Option<&str>,
     ) -> Result<DecryptedConnection, String> {
-        let mut connection = self.resolve_item_for_action(item, Some("ssh"))?;
+        self.prepare_ssh_connection_with_id(item, None, host, port, username)
+    }
+
+    fn prepare_ssh_connection_with_id(
+        &self,
+        item: &str,
+        item_id: Option<Uuid>,
+        host: Option<&str>,
+        port: Option<u16>,
+        username: Option<&str>,
+    ) -> Result<DecryptedConnection, String> {
+        let mut connection = self.resolve_action_project(item, item_id, Some("ssh"))?;
         self.vault.guard_agent_secret_use(connection.stored.id).map_err(|error| error.to_string())?;
         if let Some(jump) = connection.stored.ssh_jump_item_id { self.vault.guard_agent_secret_use(jump).map_err(|error| error.to_string())?; }
         if let Some(host) = host.map(str::trim).filter(|value| !value.is_empty()) {
@@ -810,12 +831,77 @@ fn http_target_is_visible(connection: &DecryptedConnection, source: TargetSource
             .all(crate::model::ItemModule::agent_visible)
 }
 
+fn http_auth_mode_summary(connection: &DecryptedConnection) -> String {
+    let raw = connection.stored.http_auth_type.trim();
+    if raw.is_empty() {
+        "none".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn http_follows_redirects(connection: &DecryptedConnection, target_url: Option<&url::Url>) -> bool {
+    let Some(url) = target_url else {
+        return true;
+    };
+    matches!(
+        crate::api_provider::execution_plan(&connection.stored, &connection.secrets, url),
+        Ok(crate::api_provider::ExecutionPlan::Generic)
+    )
+}
+
+fn sha256_short_digest(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let bytes = hasher.finalize();
+    let mut hex = String::with_capacity(7 + 32);
+    hex.push_str("sha256:");
+    for byte in &bytes[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn compute_http_target_digest(
+    connection: &DecryptedConnection,
+    target_url: &url::Url,
+    auth_mode: &str,
+) -> String {
+    let id = connection.stored.id.to_string();
+    let rev = connection.stored.revision.to_string();
+    let origin = target_url.origin().ascii_serialization();
+    let path = target_url.path();
+    sha256_short_digest(&["http", &id, &rev, &origin, path, auth_mode])
+}
+
 fn describe_http_target(
     connection: &DecryptedConnection,
     source: TargetSource,
     mut url: Option<url::Url>,
 ) -> HttpTarget {
-    let url = if http_target_is_visible(connection, source) {
+    let auth_mode = http_auth_mode_summary(connection);
+    let follows_redirects = http_follows_redirects(connection, url.as_ref());
+    let target_digest = url
+        .as_ref()
+        .map(|u| compute_http_target_digest(connection, u, &auth_mode));
+    let visible = http_target_is_visible(connection, source);
+    let initial_origin = if visible {
+        url.as_ref().map(|u| {
+            crate::policy::redact(
+                u.origin().ascii_serialization(),
+                &connection.stored,
+                &connection.secrets,
+            )
+        })
+    } else {
+        None
+    };
+    let url = if visible {
         url.take().map(|mut url| {
             let _ = url.set_username("");
             let _ = url.set_password(None);
@@ -826,7 +912,183 @@ fn describe_http_target(
     } else {
         None
     };
-    HttpTarget { source, url }
+    HttpTarget {
+        source,
+        url,
+        initial_origin,
+        follows_redirects: Some(follows_redirects),
+        auth_mode: Some(auth_mode),
+        project_revision: Some(connection.stored.revision),
+        target_digest,
+    }
+}
+
+fn ssh_module_is_visible(connection: &DecryptedConnection, kind: &str) -> bool {
+    let mut modules = connection
+        .stored
+        .modules
+        .iter()
+        .filter(|module| module.kind == kind)
+        .peekable();
+    if modules.peek().is_none() {
+        return false;
+    }
+    modules.all(crate::model::ItemModule::agent_visible)
+}
+
+fn describe_ssh_hop(
+    connection: &DecryptedConnection,
+    explicit_host: Option<&str>,
+    explicit_username: Option<&str>,
+    trust: &[crate::model::SshHostTrust],
+    allow_untrusted_direct: bool,
+) -> (SshHopSummary, String) {
+    let (host, host_source) = if let Some(explicit) = explicit_host
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        (Some(explicit.to_owned()), SshFieldSource::Explicit)
+    } else if ssh_module_is_visible(connection, "host") {
+        (
+            Some(connection.stored.host.clone()),
+            SshFieldSource::SavedVisible,
+        )
+    } else {
+        (None, SshFieldSource::SavedHidden)
+    };
+
+    let (username, username_source) = if let Some(explicit) = explicit_username
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        (Some(explicit.to_owned()), SshFieldSource::Explicit)
+    } else if ssh_module_is_visible(connection, "username") {
+        (
+            connection.secrets.get("username").map(str::to_owned),
+            SshFieldSource::SavedVisible,
+        )
+    } else {
+        (None, SshFieldSource::SavedHidden)
+    };
+
+    let port = if connection.stored.port == 0 {
+        22
+    } else {
+        connection.stored.port
+    };
+    let endpoint_host = ssh_endpoint_host(&connection.stored.host).unwrap_or_default();
+    let entry = trust.iter().find(|entry| {
+        entry.item_id == connection.stored.id && entry.host == endpoint_host && entry.port == port
+    });
+    let (host_trust_status, trust_token) = match entry {
+        Some(entry) => match entry.kind {
+            crate::model::SshHostTrustKind::HostKey => (
+                SshHostTrustStatus::TrustedKey,
+                format!("key:{}", entry.fingerprint),
+            ),
+            crate::model::SshHostTrustKind::CertificateAuthority => (
+                SshHostTrustStatus::TrustedCa,
+                format!("ca:{}", entry.fingerprint),
+            ),
+        },
+        None if allow_untrusted_direct => (
+            SshHostTrustStatus::AllowedUntrustedDirect,
+            "allowed-untrusted-direct".to_owned(),
+        ),
+        None => (SshHostTrustStatus::Untrusted, "untrusted".to_owned()),
+    };
+
+    let auth_mode = if connection.stored.ssh_auth_type.trim().is_empty() {
+        "password".to_owned()
+    } else {
+        connection.stored.ssh_auth_type.clone()
+    };
+
+    (
+        SshHopSummary {
+            project_id: connection.stored.id,
+            project_name: connection.stored.name.clone(),
+            project_revision: connection.stored.revision,
+            host,
+            host_source,
+            port,
+            username,
+            username_source,
+            auth_mode,
+            host_trust_status,
+        },
+        trust_token,
+    )
+}
+
+fn compute_ssh_target_digest(
+    target: &DecryptedConnection,
+    target_trust_token: &str,
+    jump: Option<(&DecryptedConnection, &str)>,
+) -> String {
+    let target_id = target.stored.id.to_string();
+    let target_rev = target.stored.revision.to_string();
+    let target_port = target.stored.port.to_string();
+    let target_user = target.secrets.get("username").unwrap_or_default();
+    let mut parts: Vec<String> = vec![
+        "ssh".to_owned(),
+        target_id,
+        target_rev,
+        target.stored.host.clone(),
+        target_port,
+        target_user.to_owned(),
+        target.stored.ssh_auth_type.clone(),
+        target_trust_token.to_owned(),
+    ];
+    if let Some((jump, jump_trust_token)) = jump {
+        parts.push("jump".to_owned());
+        parts.push(jump.stored.id.to_string());
+        parts.push(jump.stored.revision.to_string());
+        parts.push(jump.stored.host.clone());
+        parts.push(jump.stored.port.to_string());
+        parts.push(jump.secrets.get("username").unwrap_or_default().to_owned());
+        parts.push(jump.stored.ssh_auth_type.clone());
+        parts.push(jump_trust_token.to_owned());
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    sha256_short_digest(&refs)
+}
+
+fn verify_preflight_drift(
+    expected_revision: Option<u64>,
+    expected_target_digest: Option<&str>,
+    actual_revision: u64,
+    actual_target_digest: &str,
+) -> Result<(), McpToolError> {
+    if let Some(expected) = expected_revision
+        && expected != actual_revision
+    {
+        return Err(McpToolError::new(
+            McpErrorStage::PreflightDrift,
+            DispatchState::No,
+            "preflightRevisionChanged",
+            format!(
+                "Project configuration changed after preflight (expected revision {expected}, current revision {actual_revision}); execution aborted before sending"
+            ),
+            "Re-run action_capabilities preflight to verify the updated target and credentials before executing.",
+        )
+        .with_field("expectedRevision"));
+    }
+    if let Some(expected) = expected_target_digest
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && expected != actual_target_digest
+    {
+        return Err(McpToolError::new(
+            McpErrorStage::PreflightDrift,
+            DispatchState::No,
+            "preflightTargetChanged",
+            "Resolved target, jump route, authentication mode, or host trust changed after preflight; execution aborted before sending",
+            "Re-run action_capabilities preflight to confirm the current target before executing.",
+        )
+        .with_field("expectedTargetDigest"));
+    }
+    Ok(())
 }
 
 fn structured_http_data(response: &ApiResponse, connection: &DecryptedConnection) -> Option<Value> {
@@ -1260,10 +1522,28 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
+fn tool_structured_error(error: crate::mcp_error::McpToolError) -> CallToolResult {
+    let summary = error.message.clone();
+    let mut content = vec![ContentBlock::text(summary)];
+    if let Ok(json) = serde_json::to_string_pretty(&error) {
+        content.push(ContentBlock::text(json));
+    }
+    CallToolResult::error(content)
+}
+
 fn into_tool_result<T: Serialize>(result: Result<T, String>) -> CallToolResult {
     match result {
         Ok(value) => tool_success(value),
         Err(message) => tool_error(message),
+    }
+}
+
+fn into_structured_tool_result<T: Serialize>(
+    result: Result<T, crate::mcp_error::McpToolError>,
+) -> CallToolResult {
+    match result {
+        Ok(value) => tool_success(value),
+        Err(error) => tool_structured_error(error),
     }
 }
 
@@ -1374,6 +1654,9 @@ struct SshRunInput {
     )]
     item: String,
     #[serde(default)]
+    #[schemars(description = "Stable project UUID for exact selection. Omit item when providing itemId.")]
+    item_id: Option<Uuid>,
+    #[serde(default)]
     #[schemars(
         description = "Optional SSH host override, including another saved address. Omit it to use the default host. Other addresses are never tried automatically."
     )]
@@ -1412,6 +1695,21 @@ struct SshRunInput {
         description = "Optional environment-variable mapping from variable name to any secret module in item. OpenKeylet injects each value into the remote command environment and redacts it from output without returning it to the caller. The command can reference variables such as $OPENKEYLET_PASSWORD."
     )]
     secret_env: HashMap<String, String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional project revision from action_capabilities preflight. If the project changed since preflight, execution is aborted before connecting."
+    )]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional targetDigest from action_capabilities preflight. If the resolved endpoint, jump route, authentication mode, or host trust changed since preflight, execution is aborted before connecting."
+    )]
+    expected_target_digest: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional caller-supplied correlation or deployment ID (up to 128 characters). When provided, OpenKeylet persists encrypted two-phase execution state queryable via execution_status and refuses duplicate IDs."
+    )]
+    client_request_id: Option<String>,
 }
 
 const SSH_REMOTE_OUTCOME_UNKNOWN_MESSAGE: &str = "SSH remote outcome unknown: the channel closed without an exit code or signal. Check the remote task status before retrying.";
@@ -1598,6 +1896,42 @@ struct HttpSendInput {
         description = "Replace an existing response file. Defaults to true and only applies with saveResponseTo."
     )]
     overwrite_response_file: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional project revision from action_capabilities preflight. If the project changed since preflight, execution is aborted before sending."
+    )]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional targetDigest from action_capabilities preflight. If the resolved initial origin, path, or auth mode changed since preflight, execution is aborted before sending."
+    )]
+    expected_target_digest: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional caller-supplied correlation or deployment ID (up to 128 characters). When provided, OpenKeylet persists encrypted two-phase execution state queryable via execution_status and refuses duplicate IDs."
+    )]
+    client_request_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExecutionStatusInput {
+    #[serde(default)]
+    #[schemars(description = "Exact clientRequestId previously passed to ssh_run or http_send.")]
+    client_request_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional project UUID filter when listing recent execution records.")]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    #[schemars(description = "Maximum number of records to return (1 to 100, default 20).")]
+    limit: Option<u32>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionStatusOutput {
+    records: Vec<ExecutionRecord>,
+    note: &'static str,
 }
 
 fn default_http_method() -> String {
@@ -1971,10 +2305,110 @@ impl VaultMcp {
                             });
                         }
                     };
+                    let described = describe_http_target(&connection, source, Some(target));
+                    arguments["expectedRevision"] = json!(connection.stored.revision);
+                    if let Some(digest) = &described.target_digest {
+                        arguments["expectedTargetDigest"] = json!(digest);
+                    }
                     Ok(ActionResponse::Ready {
                         project: Some(project),
-                        target: ActionTarget::Http(describe_http_target(&connection, source, Some(target))),
+                        target: ActionTarget::Http(described),
                         next_call: NextCall { tool: "http_send", arguments },
+                        lookup: None,
+                    })
+                }
+                ActionCapabilitiesInput::SshRun { item, item_id, host, port, username, command, cwd } => {
+                    let project = self.match_action_project(&item, item_id, Some("ssh"))?;
+                    let ProjectMatch::Selected(mut connection, reason) = project else {
+                        return Ok(project.workflow_response());
+                    };
+                    let project = SelectedProject::new(&connection.stored, reason);
+                    if command.trim().is_empty() || command.contains('\0') {
+                        return Ok(ActionResponse::missing(NeedInputCode::InvalidParameter, "command", "caller", Some(project)));
+                    }
+                    if let Some(port_val) = port
+                        && port_val == 0
+                    {
+                        return Ok(ActionResponse::missing(NeedInputCode::InvalidParameter, "port", "caller", Some(project)));
+                    }
+                    if let Some(explicit_host) = host.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                        connection.stored.host = explicit_host.to_owned();
+                    }
+                    if let Some(explicit_port) = port {
+                        connection.stored.port = explicit_port;
+                    } else if connection.stored.port == 0 {
+                        connection.stored.port = 22;
+                    }
+                    if let Some(explicit_user) = username.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                        connection.secrets.named_secrets.insert("username".to_owned(), explicit_user.to_owned());
+                    }
+                    if connection.stored.host.trim().is_empty() {
+                        return Ok(ActionResponse::missing(NeedInputCode::MissingParameter, "host", "caller", Some(project)));
+                    }
+                    if connection.secrets.get("username").is_none() {
+                        return Ok(ActionResponse::missing(NeedInputCode::MissingParameter, "username", "caller", Some(project)));
+                    }
+                    let jump = match self.vault.ssh_jump_connection(&connection) {
+                        Ok(jump) => jump,
+                        Err(_) => {
+                            return Ok(ActionResponse::missing(NeedInputCode::MissingJumpHost, "sshJumpItemId", "project", Some(project)));
+                        }
+                    };
+                    let (trust, allow_untrusted_direct) = self
+                        .vault
+                        .direct_ssh_trust()
+                        .map_err(|error| error.to_string())?;
+                    let allow_target_untrusted = jump.is_none() && allow_untrusted_direct;
+                    let (endpoint, target_trust_token) = describe_ssh_hop(
+                        &connection,
+                        host.as_deref(),
+                        username.as_deref(),
+                        &trust,
+                        allow_target_untrusted,
+                    );
+                    let jump_described = jump.as_ref().map(|jump_conn| {
+                        describe_ssh_hop(jump_conn, None, None, &trust, false)
+                    });
+                    if let Some((ref jump_summary, _)) = jump_described
+                        && jump_summary.host_trust_status == SshHostTrustStatus::Untrusted
+                    {
+                        return Ok(ActionResponse::missing(NeedInputCode::MissingHostTrust, "jumpHostTrust", "desktopTrust", Some(project)));
+                    }
+                    if endpoint.host_trust_status == SshHostTrustStatus::Untrusted {
+                        return Ok(ActionResponse::missing(NeedInputCode::MissingHostTrust, "hostTrust", "desktopTrust", Some(project)));
+                    }
+                    let target_digest = compute_ssh_target_digest(
+                        &connection,
+                        &target_trust_token,
+                        jump.as_ref().zip(jump_described.as_ref().map(|(_, t)| t.as_str())),
+                    );
+                    let mut arguments = json!({
+                        "itemId": connection.stored.id,
+                        "command": command,
+                        "expectedRevision": connection.stored.revision,
+                        "expectedTargetDigest": target_digest,
+                    });
+                    if let Some(explicit_host) = host.filter(|v| !v.trim().is_empty()) {
+                        arguments["host"] = json!(explicit_host);
+                    }
+                    if let Some(explicit_port) = port {
+                        arguments["port"] = json!(explicit_port);
+                    }
+                    if let Some(explicit_user) = username.filter(|v| !v.trim().is_empty()) {
+                        arguments["username"] = json!(explicit_user);
+                    }
+                    if let Some(cwd) = cwd.filter(|v| !v.trim().is_empty()) {
+                        arguments["cwd"] = json!(cwd);
+                    }
+                    Ok(ActionResponse::Ready {
+                        project: Some(project),
+                        target: ActionTarget::Ssh(SshTarget {
+                            kind: "ssh",
+                            endpoint,
+                            jump_route: jump_described.map(|(summary, _)| summary),
+                            target_digest,
+                        }),
+                        next_call: NextCall { tool: "ssh_run", arguments },
                         lookup: None,
                     })
                 }
@@ -2640,65 +3074,246 @@ impl VaultMcp {
         annotations(title = "Execute an SSH command", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
     )]
     async fn ssh_run(&self, Parameters(input): Parameters<SshRunInput>) -> CallToolResult {
-        let result: Result<SshRunOutput, String> = async {
+        let result: Result<SshRunOutput, McpToolError> = async {
             let mut input = input;
             let mut placeholder_names = HashSet::new();
-            collect_secret_placeholders_text(&input.command, &mut placeholder_names)?;
+            collect_secret_placeholders_text(&input.command, &mut placeholder_names)
+                .map_err(|msg| {
+                    McpToolError::new(
+                        McpErrorStage::InputValidation,
+                        DispatchState::No,
+                        "invalidPlaceholder",
+                        msg,
+                        "Fix the {{openkeylet:...}} placeholder syntax in command.",
+                    )
+                    .with_field("command")
+                })?;
             if let Some(stdin) = input.stdin.as_deref() {
-                collect_secret_placeholders_text(stdin, &mut placeholder_names)?;
+                collect_secret_placeholders_text(stdin, &mut placeholder_names).map_err(|msg| {
+                    McpToolError::new(
+                        McpErrorStage::InputValidation,
+                        DispatchState::No,
+                        "invalidPlaceholder",
+                        msg,
+                        "Fix the {{openkeylet:...}} placeholder syntax in stdin.",
+                    )
+                    .with_field("stdin")
+                })?;
             }
             if let Some(cwd) = input.cwd.as_deref() {
-                collect_secret_placeholders_text(cwd, &mut placeholder_names)?;
+                collect_secret_placeholders_text(cwd, &mut placeholder_names).map_err(|msg| {
+                    McpToolError::new(
+                        McpErrorStage::InputValidation,
+                        DispatchState::No,
+                        "invalidPlaceholder",
+                        msg,
+                        "Fix the {{openkeylet:...}} placeholder syntax in cwd.",
+                    )
+                    .with_field("cwd")
+                })?;
             }
-            let mut connection = self.prepare_ssh_connection(
-                &input.item,
-                input.host.as_deref(),
-                input.port,
-                input.username.as_deref(),
-            )?;
+            let mut connection = self
+                .prepare_ssh_connection_with_id(
+                    &input.item,
+                    input.item_id,
+                    input.host.as_deref(),
+                    input.port,
+                    input.username.as_deref(),
+                )
+                .map_err(|msg| {
+                    McpToolError::new(
+                        McpErrorStage::ProjectResolution,
+                        DispatchState::No,
+                        "sshProjectUnavailable",
+                        msg,
+                        "Verify the SSH project name/itemId, host, port, and username.",
+                    )
+                })?;
             let item_id = connection.stored.id;
+
+            // Compute current target digest (covering target B, jump A, and host trust) for drift check.
+            let jump = self.vault.ssh_jump_connection(&connection).map_err(|err| {
+                McpToolError::new(
+                    McpErrorStage::ProjectResolution,
+                    DispatchState::No,
+                    "sshJumpUnavailable",
+                    err.to_string(),
+                    "Verify the configured SSH jump host project.",
+                )
+            })?;
+            let (trust, allow_untrusted_direct) =
+                self.vault.direct_ssh_trust().map_err(|err| {
+                    McpToolError::new(
+                        McpErrorStage::SshHostTrust,
+                        DispatchState::No,
+                        "sshTrustReadFailed",
+                        err.to_string(),
+                        "Check local vault accessibility and retry.",
+                    )
+                })?;
+            let (endpoint_summary, target_trust_token) = describe_ssh_hop(
+                &connection,
+                input.host.as_deref(),
+                input.username.as_deref(),
+                &trust,
+                jump.is_none() && allow_untrusted_direct,
+            );
+            let jump_described = jump
+                .as_ref()
+                .map(|j| describe_ssh_hop(j, None, None, &trust, false));
+            let actual_digest = compute_ssh_target_digest(
+                &connection,
+                &target_trust_token,
+                jump.as_ref()
+                    .zip(jump_described.as_ref().map(|(_, t)| t.as_str())),
+            );
+            verify_preflight_drift(
+                input.expected_revision,
+                input.expected_target_digest.as_deref(),
+                connection.stored.revision,
+                &actual_digest,
+            )?;
+
             if !placeholder_names.is_empty() {
                 let bindings = placeholder_names
                     .iter()
                     .map(|name| (name.clone(), name.clone()))
                     .collect::<HashMap<_, _>>();
-                let replacements =
-                    self.resolve_secret_bindings(&mut connection, &bindings, &input.item)?;
+                let replacements = self
+                    .resolve_secret_bindings(&mut connection, &bindings, &input.item)
+                    .map_err(|msg| {
+                        McpToolError::new(
+                            McpErrorStage::AuthPrepare,
+                            DispatchState::No,
+                            "secretBindingFailed",
+                            msg,
+                            "Check the referenced secret module name in this project.",
+                        )
+                    })?;
                 let mut used = HashSet::new();
                 let command_replacements = replacements
                     .iter()
                     .map(|(name, value)| (name.clone(), crate::executor::shell_quote(value)))
                     .collect::<HashMap<_, _>>();
                 input.command =
-                    interpolate_http_text(&input.command, &command_replacements, &mut used)?;
+                    interpolate_http_text(&input.command, &command_replacements, &mut used)
+                        .map_err(|msg| {
+                            McpToolError::new(
+                                McpErrorStage::AuthPrepare,
+                                DispatchState::No,
+                                "placeholderInterpolationFailed",
+                                msg,
+                                "Check secret placeholder names in command.",
+                            )
+                            .with_field("command")
+                        })?;
                 if let Some(cwd) = input.cwd.as_mut() {
-                    *cwd = interpolate_http_text(cwd, &replacements, &mut used)?;
+                    *cwd = interpolate_http_text(cwd, &replacements, &mut used).map_err(|msg| {
+                        McpToolError::new(
+                            McpErrorStage::AuthPrepare,
+                            DispatchState::No,
+                            "placeholderInterpolationFailed",
+                            msg,
+                            "Check secret placeholder names in cwd.",
+                        )
+                        .with_field("cwd")
+                    })?;
                 }
                 if let Some(stdin) = input.stdin.as_mut() {
-                    *stdin = interpolate_http_text(stdin, &replacements, &mut used)?;
+                    *stdin =
+                        interpolate_http_text(stdin, &replacements, &mut used).map_err(|msg| {
+                            McpToolError::new(
+                                McpErrorStage::AuthPrepare,
+                                DispatchState::No,
+                                "placeholderInterpolationFailed",
+                                msg,
+                                "Check secret placeholder names in stdin.",
+                            )
+                            .with_field("stdin")
+                        })?;
                 }
             }
-            let secret_env =
-                self.resolve_secret_bindings(&mut connection, &input.secret_env, &input.item)?;
-            self.track_with_activity_error(
-                item_id,
-                "Run SSH command".to_owned(),
-                async {
-                    execute_ssh(
-                        &self.vault,
-                        &connection,
-                        &input.command,
-                        input.cwd.as_deref(),
-                        input.timeout_seconds,
-                        &secret_env,
-                        input.stdin.as_deref(),
+            let secret_env = self
+                .resolve_secret_bindings(&mut connection, &input.secret_env, &input.item)
+                .map_err(|msg| {
+                    McpToolError::new(
+                        McpErrorStage::AuthPrepare,
+                        DispatchState::No,
+                        "secretEnvFailed",
+                        msg,
+                        "Verify the module names referenced in secretEnv.",
                     )
-                    .await
-                    .map(SshRunOutput::from)
-                },
-                SshRunOutput::error_message,
+                    .with_field("secretEnv")
+                })?;
+
+            let action_summary = ssh_activity_action(&input.command, &connection);
+            let target_summary = match &endpoint_summary.host {
+                Some(h) => format!("{h}:{}", endpoint_summary.port),
+                None => format!("[HIDDEN]:{}", endpoint_summary.port),
+            };
+            let ticket = self.ledger.begin_not_started(
+                input.client_request_id.as_deref(),
+                "ssh_run",
+                item_id,
+                connection.stored.name.clone(),
+                target_summary,
+                action_summary.clone(),
+            )?;
+
+            let started = Instant::now();
+            self.ledger.mark_dispatched(&ticket);
+            let exec_result = execute_ssh(
+                &self.vault,
+                &connection,
+                &input.command,
+                input.cwd.as_deref(),
+                input.timeout_seconds,
+                &secret_env,
+                input.stdin.as_deref(),
             )
             .await
+            .map(SshRunOutput::from);
+            let duration_ms = started.elapsed().as_millis() as u64;
+
+            let redact = |message: String| {
+                crate::policy::redact(message, &connection.stored, &connection.secrets)
+            };
+
+            match exec_result {
+                Ok(output) => {
+                    let problem = output.error_message().map(|m| redact(m.to_owned()));
+                    let _ = self.vault.add_activity(NewActivity {
+                        status: if problem.is_some() { "error" } else { "success" }.to_owned(),
+                        source: self.activity_source(),
+                        connection_name: connection.stored.name.clone(),
+                        action: action_summary,
+                        duration_ms,
+                        error: problem.unwrap_or_default(),
+                    });
+                    self.ledger.mark_completed_ssh(
+                        &ticket,
+                        duration_ms,
+                        output.response.exit_code,
+                        output.response.signal.clone(),
+                    );
+                    Ok(output)
+                }
+                Err(error) => {
+                    let message = redact(error.to_string());
+                    let structured_err =
+                        ssh_error_from_anyhow(&error, message.clone()).redacted(redact);
+                    let _ = self.vault.add_activity(NewActivity {
+                        status: "error".to_owned(),
+                        source: self.activity_source(),
+                        connection_name: connection.stored.name.clone(),
+                        action: action_summary,
+                        duration_ms,
+                        error: message,
+                    });
+                    self.ledger.mark_failed(&ticket, duration_ms, &structured_err);
+                    Err(structured_err)
+                }
+            }
         }
         .await;
         match result {
@@ -2711,7 +3326,7 @@ impl VaultMcp {
                 }
                 result
             }
-            Err(message) => tool_error(message),
+            Err(error) => tool_structured_error(error),
         }
     }
 
@@ -2802,7 +3417,7 @@ impl VaultMcp {
     )]
     async fn http_send(&self, Parameters(input): Parameters<HttpSendInput>) -> CallToolResult {
         let structured = input.workflow.is_some() || matches!(input.response_format, HttpResponseFormat::Structured);
-        let result: Result<HttpToolResponse, String> = async {
+        let result: Result<HttpToolResponse, McpToolError> = async {
             let mut input = input;
             let workflow = input.workflow.take();
             if workflow.is_some()
@@ -2812,20 +3427,81 @@ impl VaultMcp {
                     || input.body_base64.is_some() || !input.secret_bindings.is_empty()
                     || input.save_response_to.is_some())
             {
-                return Err("A native workflow requires itemId and supplies its own HTTP request parameters".to_owned());
+                return Err(McpToolError::new(
+                    McpErrorStage::InputValidation,
+                    DispatchState::No,
+                    "invalidNativeWorkflowArgs",
+                    "A native workflow requires itemId and supplies its own HTTP request parameters",
+                    "Call action_capabilities with nativeApi and use its returned arguments.",
+                )
+                .with_field("workflow"));
             }
-            include_http_secret_bindings(&mut input)?;
+            include_http_secret_bindings(&mut input).map_err(|msg| {
+                McpToolError::new(
+                    McpErrorStage::InputValidation,
+                    DispatchState::No,
+                    "invalidSecretPlaceholder",
+                    msg,
+                    "Fix the {{openkeylet:...}} placeholder syntax before retrying.",
+                )
+            })?;
             let has_secret_bindings = !input.secret_bindings.is_empty();
-            let (mut connection, reason) = self.resolve_action_project_with_reason(&input.item, input.item_id, Some("http"))?;
-            self.vault.guard_agent_secret_use(connection.stored.id).map_err(|error| error.to_string())?;
+            let (mut connection, reason) = self
+                .resolve_action_project_with_reason(&input.item, input.item_id, Some("http"))
+                .map_err(|msg| {
+                    McpToolError::new(
+                        McpErrorStage::ProjectResolution,
+                        DispatchState::No,
+                        "httpProjectUnavailable",
+                        msg,
+                        "Verify the project name or itemId using items_search.",
+                    )
+                    .with_field("item")
+                })?;
+            self.vault
+                .guard_agent_secret_use(connection.stored.id)
+                .map_err(|error| {
+                    McpToolError::new(
+                        McpErrorStage::AuthPrepare,
+                        DispatchState::No,
+                        "secretUseDenied",
+                        error.to_string(),
+                        "Check project permissions in OpenKeylet.",
+                    )
+                })?;
             let item_id = connection.stored.id;
+            let expected_revision = input.expected_revision;
+            let expected_target_digest = input.expected_target_digest.clone();
+            let client_request_id = input.client_request_id.clone();
+
             let (request, source, mut lookup) = if let Some(workflow) = &workflow {
-                let service = native_service(&connection, workflow).ok_or("Project does not support this native operation")?;
+                let service = native_service(&connection, workflow).ok_or_else(|| {
+                    McpToolError::new(
+                        McpErrorStage::ProjectResolution,
+                        DispatchState::No,
+                        "unsupportedNativeOperation",
+                        "Project does not support this native operation",
+                        "Select a compatible native API project or use ordinary HTTP.",
+                    )
+                })?;
                 if service.status != crate::api_provider::ConfigurationStatus::Ready {
-                    return Err("Project is missing the native service configuration".to_owned());
+                    return Err(McpToolError::new(
+                        McpErrorStage::AuthPrepare,
+                        DispatchState::No,
+                        "missingNativeConfiguration",
+                        "Project is missing the native service configuration",
+                        "Complete the required provider bindings in OpenKeylet.",
+                    ));
                 }
                 let mut prepared = workflow.prepare(&connection).map_err(|issue| {
-                    format!("{} {}", if issue.invalid { "Invalid" } else { "Missing" }, issue.field)
+                    McpToolError::new(
+                        McpErrorStage::InputValidation,
+                        DispatchState::No,
+                        "invalidWorkflowInput",
+                        format!("{} {}", if issue.invalid { "Invalid" } else { "Missing" }, issue.field),
+                        "Provide the required native workflow parameter.",
+                    )
+                    .with_field(issue.field)
                 })?;
                 prepared.request.timeout_seconds = input.timeout_seconds.or(Some(30));
                 prepared.request.max_response_bytes = input.max_response_bytes;
@@ -2833,27 +3509,129 @@ impl VaultMcp {
                 (prepared.request, TargetSource::Saved, prepared.lookup)
             } else {
                 let source = http_target_source(&input.url);
-                self.prepare_http_secret_bindings(&mut connection, &mut input)?;
-                (ApiRequestInput {
-                    url: input.url,
-                    method: input.method,
-                    query: input.query,
-                    headers: input.headers,
-                    body: input.body,
-                    form: input.form,
-                    files: input.files,
-                    body_base64: input.body_base64,
-                    timeout_seconds: input.timeout_seconds,
-                    max_response_bytes: input.max_response_bytes,
-                    save_response_to: input.save_response_to,
-                    overwrite_response_file: input.overwrite_response_file,
-                }, source, None)
+                self.prepare_http_secret_bindings(&mut connection, &mut input)
+                    .map_err(|msg| {
+                        McpToolError::new(
+                            McpErrorStage::AuthPrepare,
+                            DispatchState::No,
+                            "secretBindingFailed",
+                            msg,
+                            "Verify the secret modules referenced by placeholders or secretBindings.",
+                        )
+                    })?;
+                (
+                    ApiRequestInput {
+                        url: input.url,
+                        method: input.method,
+                        query: input.query,
+                        headers: input.headers,
+                        body: input.body,
+                        form: input.form,
+                        files: input.files,
+                        body_base64: input.body_base64,
+                        timeout_seconds: input.timeout_seconds,
+                        max_response_bytes: input.max_response_bytes,
+                        save_response_to: input.save_response_to,
+                        overwrite_response_file: input.overwrite_response_file,
+                    },
+                    source,
+                    None,
+                )
             };
+
+            if expected_revision.is_some() || expected_target_digest.is_some() {
+                let preview_url =
+                    preview_api_request(&connection, &request.url, &request.method, &request.query)
+                        .map_err(|_| {
+                            McpToolError::new(
+                                McpErrorStage::PreflightDrift,
+                                DispatchState::No,
+                                "preflightTargetInvalid",
+                                "Project configuration or target became invalid after preflight; execution aborted before sending",
+                                "Re-run action_capabilities preflight to inspect the updated configuration.",
+                            )
+                        })?;
+                let auth_mode = http_auth_mode_summary(&connection);
+                let actual_digest =
+                    compute_http_target_digest(&connection, &preview_url, &auth_mode);
+                verify_preflight_drift(
+                    expected_revision,
+                    expected_target_digest.as_deref(),
+                    connection.stored.revision,
+                    &actual_digest,
+                )?;
+            }
+
             let mut action = describe_api_request(&connection.stored, &request);
             if has_secret_bindings || workflow.is_some() {
                 action = crate::policy::redact(action, &connection.stored, &connection.secrets);
             }
-            let mut response = self.track(item_id, action, execute_api(&connection, request)).await?;
+            let target_summary = if http_target_is_visible(&connection, source) {
+                action.clone()
+            } else {
+                "API [HIDDEN]".to_owned()
+            };
+            let ticket = self.ledger.begin_not_started(
+                client_request_id.as_deref(),
+                "http_send",
+                item_id,
+                connection.stored.name.clone(),
+                target_summary,
+                action.clone(),
+            )?;
+
+            let started = Instant::now();
+            self.ledger.mark_dispatched(&ticket);
+            let exec_result = execute_api(&connection, request).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let redact = |message: String| {
+                crate::policy::redact(message, &connection.stored, &connection.secrets)
+            };
+
+            let mut response = match exec_result {
+                Ok(resp) => {
+                    let _ = self.vault.add_activity(NewActivity {
+                        status: "success".to_owned(),
+                        source: self.activity_source(),
+                        connection_name: connection.stored.name.clone(),
+                        action,
+                        duration_ms,
+                        error: String::new(),
+                    });
+                    self.ledger
+                        .mark_completed_http(&ticket, duration_ms, resp.status);
+                    resp
+                }
+                Err(error) => {
+                    let message = redact(error.to_string());
+                    let structured_err = match downcast_mcp_error(&error) {
+                        Some(mut typed) => {
+                            typed.message = message.clone();
+                            typed.redacted(redact)
+                        }
+                        None => McpToolError::new(
+                            McpErrorStage::AuthPrepare,
+                            DispatchState::No,
+                            "httpPrepareFailed",
+                            message.clone(),
+                            "Check the HTTP request parameters and project configuration before retrying.",
+                        )
+                        .redacted(redact),
+                    };
+                    let _ = self.vault.add_activity(NewActivity {
+                        status: "error".to_owned(),
+                        source: self.activity_source(),
+                        connection_name: connection.stored.name.clone(),
+                        action,
+                        duration_ms,
+                        error: message,
+                    });
+                    self.ledger
+                        .mark_failed(&ticket, duration_ms, &structured_err);
+                    return Err(structured_err);
+                }
+            };
+
             let pagination = workflow.as_ref().and_then(|workflow| workflow.next_page(&response)).and_then(|next| {
                 let next_call = native_next_call(item_id, &next);
                 let secrets = zeroize::Zeroizing::new(connection.secrets.non_empty_values());
@@ -2912,9 +3690,75 @@ impl VaultMcp {
                     Err(_) => tool_error("OpenKeylet could not serialize the tool result."),
                 }
             }
-            result => into_tool_result(result),
+            result => into_structured_tool_result(result),
         }
     }
+
+    #[tool(
+        name = "execution_status",
+        description = "Read-only lookup of OpenKeylet SSH and HTTP execution records by clientRequestId or projectId. Distinguishes not_started, dispatched_unknown, and completed states with redacted metadata only (no secrets, stdout, or response bodies). Calls with an explicit clientRequestId are persisted in an encrypted local ledger across restarts. Connector status reflects submission and exit status only; application version or deployment verification must still come from the service or deployment script.",
+        output_schema = rmcp::handler::server::tool::schema_for_type::<ExecutionStatusOutput>(),
+        annotations(title = "Query execution records", read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn execution_status(
+        &self,
+        Parameters(input): Parameters<ExecutionStatusInput>,
+    ) -> CallToolResult {
+        let result: Result<ExecutionStatusOutput, McpToolError> = (|| {
+            let client_request_id = input
+                .client_request_id
+                .as_deref()
+                .map(ExecutionLedger::validate_client_request_id)
+                .transpose()?;
+            let enabled_projects: HashSet<Uuid> = self
+                .vault
+                .list_decrypted_connections()
+                .map_err(|err| {
+                    McpToolError::new(
+                        McpErrorStage::ProjectResolution,
+                        DispatchState::No,
+                        "vaultReadFailed",
+                        err.to_string(),
+                        "Ensure the OpenKeylet vault is accessible and retry.",
+                    )
+                })?
+                .into_iter()
+                .filter(|c| c.stored.enabled)
+                .map(|c| c.stored.id)
+                .collect();
+            let limit = input.limit.unwrap_or(20) as usize;
+            let records = self.ledger.query(
+                client_request_id.as_deref(),
+                input.project_id,
+                limit,
+                &enabled_projects,
+            )?;
+            Ok(ExecutionStatusOutput {
+                records,
+                note: "Connector records report submission and exit status only; verify live application version or health separately.",
+            })
+        })();
+        into_structured_tool_result(result)
+    }
+}
+
+fn ssh_activity_action(command: &str, connection: &DecryptedConnection) -> String {
+    let redacted = crate::policy::redact(
+        command.to_owned(),
+        &connection.stored,
+        &connection.secrets,
+    );
+    let body = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if body.is_empty() {
+        return "SSH".to_owned();
+    }
+    let prefix = "SSH ";
+    let room = 160 - prefix.chars().count();
+    if body.chars().count() <= room {
+        return format!("{prefix}{body}");
+    }
+    let kept: String = body.chars().take(room - 1).collect();
+    format!("{prefix}{kept}…")
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -3303,9 +4147,24 @@ mod tests {
         };
         let response = structured_value(&preview("{{openkeylet:Value}}").await);
         assert_eq!(response["status"], "ready");
-        assert_eq!(response["target"], json!({ "source": "relative" }));
+        assert_eq!(response["target"]["source"], "relative");
+        assert!(response["target"].get("url").is_none());
+        assert!(response["target"].get("initialOrigin").is_none());
+        assert_eq!(response["target"]["followsRedirects"], true);
+        assert_eq!(response["target"]["authMode"], "none");
+        assert_eq!(response["target"]["projectRevision"], 1);
+        assert!(
+            response["target"]["targetDigest"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("sha256:"))
+        );
         assert_eq!(response["nextCall"]["arguments"]["url"], "relative");
         assert_eq!(response["nextCall"]["arguments"]["body"], "{{openkeylet:Value}}");
+        assert_eq!(response["nextCall"]["arguments"]["expectedRevision"], 1);
+        assert_eq!(
+            response["nextCall"]["arguments"]["expectedTargetDigest"],
+            response["target"]["targetDigest"]
+        );
         let wire = response.to_string();
         assert!(!wire.contains("fixture.invalid"));
         assert!(!wire.contains("fixture-secret"));
@@ -4731,6 +5590,280 @@ mod tests {
         assert_eq!(explicit.stored.host, "b.example");
         assert_eq!(explicit.stored.port, 2222);
         assert_eq!(explicit.secrets.get("password"), Some("mock-only"));
+    }
+
+    #[test]
+    fn ssh_activity_action_redacts_collapses_and_caps() {
+        let directory = tempdir().unwrap();
+        let vault = Vault::open(directory.path().join("vault")).unwrap();
+        let long_secret = format!("SECRETPREFIX{}", "Q".repeat(80));
+        let multiline_secret = "alphaNEON\nbetaNEON";
+        let saved = vault
+            .save_connection(
+                serde_json::from_value(serde_json::json!({
+                    "name": "activity-ssh",
+                    "itemType": "ssh",
+                    "modules": [
+                        {"kind": "host", "value": "a.example"},
+                        {"kind": "password"},
+                        {"kind": "customSecret", "name": "longSecret"}
+                    ],
+                    "secrets": {
+                        "password": multiline_secret,
+                        "namedSecrets": { "longSecret": long_secret }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let connection = vault.get_connection(saved.id).unwrap();
+        assert_eq!(connection.secrets.password.as_deref(), Some(multiline_secret));
+        assert_eq!(connection.secrets.get("longSecret"), Some(long_secret.as_str()));
+
+        assert_eq!(ssh_activity_action("ls -la", &connection), "SSH ls -la");
+        assert_eq!(
+            ssh_activity_action("echo  foo\nbar", &connection),
+            "SSH echo foo bar"
+        );
+        assert_eq!(ssh_activity_action(" \n\t ", &connection), "SSH");
+
+        let whole = "测".repeat(156);
+        assert_eq!(ssh_activity_action(&whole, &connection), format!("SSH {whole}"));
+        let truncated = ssh_activity_action(&"测".repeat(157), &connection);
+        assert_eq!(truncated.chars().count(), 160);
+        assert_eq!(truncated, format!("SSH {}…", "测".repeat(155)));
+
+        let straddling = format!("{} {long_secret} {}", "p".repeat(140), "z".repeat(40));
+        let redacted = ssh_activity_action(&straddling, &connection);
+        assert_eq!(
+            redacted,
+            format!("SSH {} [REDACTED] {}…", "p".repeat(140), "z".repeat(3))
+        );
+        assert_eq!(redacted.chars().count(), 160);
+        assert!(!redacted.contains("SECRETPREFIX"));
+        assert!(!redacted.contains(&long_secret));
+
+        let multiline = ssh_activity_action(&format!("echo {multiline_secret} done"), &connection);
+        assert_eq!(multiline, "SSH echo [REDACTED] done");
+        assert!(!multiline.contains("alphaNEON"));
+        assert!(!multiline.contains("betaNEON"));
+        assert!(!multiline.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn ssh_preflight_respects_agent_visible_requires_trust_and_detects_drift() {
+        let directory = tempdir().unwrap();
+        let vault = Vault::open(directory.path().join("vault")).unwrap();
+        let saved = vault
+            .save_connection(
+                serde_json::from_value(json!({
+                    "name": "prod-box",
+                    "itemType": "ssh",
+                    "modules": [
+                        {"kind": "host", "value": "secret-internal.example", "agentVisible": false},
+                        {"kind": "port", "value": "2222"},
+                        {"kind": "username", "agentVisible": false},
+                        {"kind": "password"}
+                    ],
+                    "secrets": {
+                        "password": "mock-password",
+                        "namedSecrets": { "username": "hidden-deploy-user" }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let mcp = VaultMcp::new(vault.clone());
+
+        // Without host trust, SSH preflight must stop with missingHostTrust.
+        let untrusted_input: ActionCapabilitiesInput = serde_json::from_value(json!({
+            "action": "sshRun",
+            "itemId": saved.id,
+            "command": "uname -a"
+        }))
+        .unwrap();
+        let untrusted = structured_value(&mcp.action_capabilities(Parameters(untrusted_input)).await);
+        assert_eq!(untrusted["status"], "needsInput");
+        assert_eq!(untrusted["code"], "missingHostTrust");
+        assert!(!untrusted.to_string().contains("secret-internal.example"));
+        assert!(!untrusted.to_string().contains("hidden-deploy-user"));
+
+        // Confirm host key trust; preflight becomes ready without leaking hidden host/username.
+        vault
+            .set_ssh_host_trust(
+                saved.id,
+                "secret-internal.example",
+                2222,
+                Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            )
+            .unwrap();
+        let ready_input: ActionCapabilitiesInput = serde_json::from_value(json!({
+            "action": "sshRun",
+            "itemId": saved.id,
+            "command": "uname -a"
+        }))
+        .unwrap();
+        let ready = structured_value(&mcp.action_capabilities(Parameters(ready_input)).await);
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["target"]["kind"], "ssh");
+        assert_eq!(ready["target"]["endpoint"]["hostSource"], "savedHidden");
+        assert_eq!(ready["target"]["endpoint"]["usernameSource"], "savedHidden");
+        assert!(ready["target"]["endpoint"].get("host").is_none());
+        assert!(ready["target"]["endpoint"].get("username").is_none());
+        assert_eq!(ready["target"]["endpoint"]["hostTrustStatus"], "trustedKey");
+        assert!(!ready.to_string().contains("secret-internal.example"));
+        assert!(!ready.to_string().contains("hidden-deploy-user"));
+
+        let next_args = ready["nextCall"]["arguments"].clone();
+        assert_eq!(next_args["expectedRevision"], saved.revision);
+        assert!(next_args["expectedTargetDigest"].as_str().is_some());
+
+        // Rotate host trust fingerprint after preflight -> ssh_run must abort with preflight_drift (dispatched: no).
+        vault
+            .set_ssh_host_trust(
+                saved.id,
+                "secret-internal.example",
+                2222,
+                Some("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"),
+            )
+            .unwrap();
+        let run_input: SshRunInput = serde_json::from_value(next_args).unwrap();
+        let drifted = mcp.ssh_run(Parameters(run_input)).await;
+        assert_eq!(drifted.is_error, Some(true));
+        assert!(drifted.structured_content.is_none());
+        let err_json: Value = serde_json::from_str(
+            drifted.content[1].as_text().unwrap().text.as_str(),
+        )
+        .unwrap();
+        assert_eq!(err_json["stage"], "preflight_drift");
+        assert_eq!(err_json["dispatched"], "no");
+        assert_eq!(err_json["fieldPath"], "expectedTargetDigest");
+    }
+
+    #[tokio::test]
+    async fn http_send_drift_and_execution_status_tool_work_end_to_end() {
+        let directory = tempdir().unwrap();
+        let vault = Vault::open(directory.path().join("vault")).unwrap();
+        let saved = vault
+            .save_connection(
+                serde_json::from_value(json!({
+                    "name": "status-api",
+                    "itemType": "api",
+                    "modules": [
+                        {"kind": "url", "value": "https://api.example.invalid"},
+                        {"kind": "apiCredential"}
+                    ],
+                    "httpAuthType": "bearer",
+                    "secrets": { "namedSecrets": { "apiCredential": "mock-token" } }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let mcp = VaultMcp::new(vault.clone());
+
+        // Preflight returns initialOrigin, authMode, and drift guard fields.
+        let preview_input: ActionCapabilitiesInput = serde_json::from_value(json!({
+            "action": "httpRequest",
+            "itemId": saved.id,
+            "url": "/v1/health"
+        }))
+        .unwrap();
+        let preview = structured_value(&mcp.action_capabilities(Parameters(preview_input)).await);
+        assert_eq!(preview["status"], "ready");
+        assert_eq!(preview["target"]["initialOrigin"], "https://api.example.invalid");
+        assert_eq!(preview["target"]["authMode"], "bearer");
+        assert_eq!(preview["target"]["followsRedirects"], true);
+
+        // Passing a mismatched expectedRevision fails before sending with structured preflight_drift.
+        let drifted_input: HttpSendInput = serde_json::from_value(json!({
+            "itemId": saved.id,
+            "url": "/v1/health",
+            "expectedRevision": saved.revision + 99
+        }))
+        .unwrap();
+        let drifted = mcp.http_send(Parameters(drifted_input)).await;
+        assert_eq!(drifted.is_error, Some(true));
+        assert!(drifted.structured_content.is_none());
+        let err_json: Value = serde_json::from_str(
+            drifted.content[1].as_text().unwrap().text.as_str(),
+        )
+        .unwrap();
+        assert_eq!(err_json["stage"], "preflight_drift");
+        assert_eq!(err_json["dispatched"], "no");
+
+        // Record an execution via ledger and query through execution_status tool.
+        let ticket = mcp
+            .ledger
+            .begin_not_started(
+                Some("deploy-99"),
+                "ssh_run",
+                saved.id,
+                saved.name.clone(),
+                "api.example.invalid:22".into(),
+                "SSH deploy".into(),
+            )
+            .unwrap();
+        mcp.ledger.mark_dispatched(&ticket);
+
+        let status = structured_value(
+            &mcp.execution_status(Parameters(ExecutionStatusInput {
+                client_request_id: Some("deploy-99".into()),
+                project_id: None,
+                limit: Some(10),
+            }))
+            .await,
+        );
+        assert_eq!(status["records"].as_array().unwrap().len(), 1);
+        assert_eq!(status["records"][0]["clientRequestId"], "deploy-99");
+        assert_eq!(status["records"][0]["state"], "dispatched_unknown");
+    }
+
+    #[test]
+    fn all_mcp_tool_schemas_stay_within_pibot_validator_budget() {
+        let directory = tempdir().unwrap();
+        let vault = Vault::open(directory.path().join("vault")).unwrap();
+        let mcp = VaultMcp::new(vault);
+        let tools = mcp.list_tools();
+        assert!(!tools.is_empty());
+
+        fn walk(value: &Value, depth: usize, nodes: &mut usize, max_depth: &mut usize) {
+            *nodes += 1;
+            if depth > *max_depth {
+                *max_depth = depth;
+            }
+            match value {
+                Value::Object(map) => {
+                    for child in map.values() {
+                        walk(child, depth + 1, nodes, max_depth);
+                    }
+                }
+                Value::Array(items) => {
+                    for child in items {
+                        walk(child, depth + 1, nodes, max_depth);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for tool in &tools {
+            let schema = Value::Object(tool.input_schema.as_ref().clone());
+            let mut nodes = 0;
+            let mut max_depth = 0;
+            walk(&schema, 0, &mut nodes, &mut max_depth);
+            assert!(
+                nodes <= 1500,
+                "Tool '{}' schema has {} nodes (approaching PiBot 2000 limit)",
+                tool.name,
+                nodes
+            );
+            assert!(
+                max_depth <= 20,
+                "Tool '{}' schema has depth {} (approaching PiBot 24 limit)",
+                tool.name,
+                max_depth
+            );
+        }
     }
 
 }

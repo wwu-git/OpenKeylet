@@ -1490,30 +1490,36 @@ async fn prepare_import(
     app: AppHandle,
     runtime: State<'_, AppRuntime>,
     format: String,
+    password: Option<String>,
 ) -> Result<Option<serde_json::Value>, String> {
+    let password = password.map(zeroize::Zeroizing::new);
     let epoch = {
         let mut owner = runtime.authorized_owner().await?;
         owner.pending_import = None;
         owner.session.epoch()
     };
-    let extension = match format.as_str() {
-        "bitwarden" => "json",
-        "chrome" | "1password-csv" => "csv",
-        "keepass" => "xml",
-        "1pux" => "1pux",
+    let extensions: &[&str] = match format.as_str() {
+        "bitwarden" => &["json"],
+        "chrome" | "1password-csv" => &["csv"],
+        "keepass" => &["xml", "kdbx"],
+        "1pux" => &["1pux"],
         _ => return Err("Unsupported import format".into()),
     };
     let selected = app
         .dialog()
         .file()
-        .add_filter("Vault export", &[extension])
+        .add_filter("Vault export", extensions)
         .blocking_pick_file();
     let Some(path) = selected else {
         return Ok(None);
     };
     let mut owner = runtime.same_owner(epoch).await?;
-    let parsed = crate::migration::read(&path.into_path().map_err(command_error)?, &format)
-        .map_err(command_error)?;
+    let parsed = crate::migration::read_with_password(
+        &path.into_path().map_err(command_error)?,
+        &format,
+        password.as_deref().map(String::as_str),
+    )
+    .map_err(command_error)?;
     stage_import(&runtime.vault, &mut owner, &parsed.entries, parsed.preview).map(Some)
 }
 

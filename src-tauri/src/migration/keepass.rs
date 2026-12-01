@@ -377,6 +377,72 @@ pub(super) fn parse(bytes: &[u8], preview: &mut Preview) -> Result<Vec<Entry>> {
     data.convert(preview)
 }
 
+pub(super) fn parse_database(db: &::keepass::Database, preview: &mut Preview) -> Result<Vec<Entry>> {
+    let mut data = Export {
+        recycle_uuid: db.meta.recyclebin_uuid.map(|id| id.into_bytes()),
+        recycle_enabled: db.meta.recyclebin_enabled,
+        ..Default::default()
+    };
+    let mut pending = vec![(db.root().id(), None, 0)];
+    while let Some((id, parent, depth)) = pending.pop() {
+        ensure!(depth < MAX_DEPTH, "KeePass group nesting is too deep");
+        ensure!(
+            data.groups.len() < MAX_ITEMS,
+            "KeePass export has too many groups"
+        );
+        let Some(group) = db.group(id) else {
+            continue;
+        };
+        let index = data.groups.len();
+        data.groups.push(Group {
+            parent,
+            name: Some(XmlText::new(group.name.clone())),
+            uuid: Some(id.uuid().into_bytes()),
+        });
+        for source in group.entries() {
+            ensure!(
+                data.entries.len() < MAX_ITEMS,
+                "Import contains more than 50,000 items"
+            );
+            let mut entry = CurrentEntry {
+                group: index,
+                fields: HashMap::new(),
+                protected_native_totp: false,
+            };
+            for (key, value) in &source.fields {
+                if let Some(key) = Key::parse(key) {
+                    let value = XmlText::new(value.get().clone());
+                    ensure!(
+                        entry.fields.insert(key, value).is_none(),
+                        "KeePass entry repeats a standard field"
+                    );
+                } else if !value.is_empty() {
+                    preview.warn("keepassCustomFields");
+                }
+            }
+            if source
+                .history
+                .as_ref()
+                .is_some_and(|history| !history.get_entries().is_empty())
+            {
+                preview.warn("keepassHistory");
+            }
+            if source.attachments().next().is_some() {
+                preview.warn("keepassAttachments");
+            }
+            data.entries.push(entry);
+        }
+        let children: Vec<_> = group.group_ids().collect();
+        pending.extend(
+            children
+                .into_iter()
+                .rev()
+                .map(|child| (child, Some(index), depth + 1)),
+        );
+    }
+    data.convert(preview)
+}
+
 impl CurrentEntry {
     fn get(&self, key: Key) -> &str {
         self.fields.get(&key).map_or("", |value| value.as_str())
